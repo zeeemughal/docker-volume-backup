@@ -67,11 +67,18 @@ require_env() {
 }
 
 ensure_repo() {
-    if restic cat config >/dev/null 2>&1; then
+    local err
+    if err=$(restic cat config 2>&1 >/dev/null); then
         log INFO "Repository reachable."
         return 0
     fi
-    log INFO "Repository not initialized (or unreachable) — trying restic init."
+    # Only create a repository when restic says there is none. Any other error (wrong
+    # password, expired token, network) must not lead to a new, empty repository.
+    if ! grep -q 'Fatal: repository does not exist' <<< "$err"; then
+        log ERROR "Repository not reachable (password, rclone token or network): $(tail -n 1 <<< "$err")"
+        return 1
+    fi
+    log INFO "No repository at $RESTIC_REPOSITORY yet — running restic init."
     # shellcheck disable=SC2086
     if ! restic init ${RESTIC_INIT_ARGS:-}; then
         log ERROR "restic init failed — check RESTIC_REPOSITORY, password, rclone config and network."
@@ -128,9 +135,9 @@ run_backup() {
         sh -c "$PRE_BACKUP_CMD" || { log ERROR "PRE_BACKUP_CMD failed; backup skipped."; rc=1; }
     fi
 
-    # Don't stop the app if the repository is unreachable / password wrong.
-    if [[ $rc -eq 0 ]] && ! restic cat config >/dev/null 2>&1; then
-        log ERROR "Repository not reachable (password, rclone token or network); containers not stopped, backup skipped."
+    # Create the repository if there is none yet; don't stop the app if it is unreachable.
+    if [[ $rc -eq 0 ]] && ! ensure_repo; then
+        log ERROR "Containers not stopped, backup skipped."
         rc=1
     fi
 
