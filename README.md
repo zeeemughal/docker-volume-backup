@@ -1,128 +1,120 @@
-# Docker Restic Backup Automation
+# docker-volume-backup
 
-This Docker container automates backups using Restic, with support for scheduled backups and Docker container management during the backup process.
+Scheduled [restic](https://restic.net) backups of a mounted folder, for any restic backend
+(including Google Drive and others via rclone). It can stop containers during the backup for a
+consistent copy and always starts them again, even if the backup fails.
 
 ## Features
 
-- Automated Restic backup execution
-- Cron-based scheduling support
-- Docker container stop/start management during backups
-- Automatic Restic repository initialization
-- Configurable retention policy
-- Support for backup restoration
+- Real cron scheduling (busybox `crond`): `BACKUP_CRON`, `PRUNE_CRON`, `CHECK_CRON` with full 5-field
+  syntax (`*/15`, `1-5`, `0,30`, …), in the container's `TZ`.
+- Jobs never overlap (file lock); stale restic locks are cleared before each job.
+- Repository is created automatically (`restic init`) on first start.
+- Checks the repository is reachable **before** stopping containers.
+- Stops `DOCKER_STOP_CONTAINERS` during the backup and always starts them again.
+- `PRE_BACKUP_CMD` / `POST_BACKUP_CMD` hooks (e.g. a database dump instead of stopping a container).
+- Failure alerts to a webhook (`NOTIFY_URL`), optionally success too.
+- Correct exit codes; manual commands for backup, prune, check, snapshots, restore and any restic command.
+- Pinned Alpine base image, multi-arch (amd64/arm64).
 
-## Environment Variables
+## Environment variables
 
-### Backup Service
-Required:
-- `RESTIC_REPOSITORY`: The repository location where backups will be stored (e.g., "rclone:gdrive:/backup")
-- `RESTIC_PASSWORD`: Password for the Restic repository
+| Variable | Required | Description |
+| --- | --- | --- |
+| `RESTIC_REPOSITORY` | yes | e.g. `rclone:gdrive:/myapp`, `s3:…`, `/repo` |
+| `RESTIC_PASSWORD` | yes | Repository password. Put it in `.env`, not in the compose file. |
+| `BACKUP_CRON` | | Backup schedule, e.g. `0 21 * * *` |
+| `PRUNE_CRON` | | Schedule for `restic forget $RESTIC_FORGET_ARGS` |
+| `CHECK_CRON` | | Schedule for `restic check $RESTIC_CHECK_ARGS` |
+| `RESTIC_FORGET_ARGS` | | e.g. `--prune --keep-daily 7 --keep-weekly 4 --keep-monthly 6` |
+| `RESTIC_CHECK_ARGS` | | e.g. `--read-data-subset=10%` (or `--read-data` for small repos) |
+| `RESTIC_JOB_ARGS` | | Extra `restic backup` args, e.g. `--exclude '*.log' --tag app` |
+| `RESTIC_INIT_ARGS` | | Extra `restic init` args |
+| `BACKUP_PATHS` | | Space-separated paths to back up. Default `/data/backup` |
+| `DOCKER_STOP_CONTAINERS` | | Comma-separated container names to stop during the backup (needs `docker.sock`) |
+| `STOP_WAIT_SECONDS` | | Wait after stopping containers. Default `10` |
+| `PRE_BACKUP_CMD` | | Shell command before the backup; if it fails the backup is skipped |
+| `POST_BACKUP_CMD` | | Shell command after the backup (always runs; `BACKUP_STATUS` = exit code) |
+| `NOTIFY_URL` | | Webhook URL; gets `POST {"text": "..."}` on failure (Slack/Mattermost/Google Chat compatible) |
+| `NOTIFY_ON_SUCCESS` | | `true` to also notify on success |
+| `HOSTNAME_TAG` | | restic `--host`. Default: container hostname. **Set it** (or `hostname:` in compose) so restic finds the previous snapshot after the container is recreated. |
+| `RUN_ON_STARTUP` | | `true` = run backup, prune and check once at start (only those with a schedule) |
+| `TZ` | | Timezone, e.g. `Asia/Karachi` |
 
-Optional:
-- `BACKUP_CRON`: Cron expression for scheduling backups (e.g., "* * * * *")
-- `PRUNE_CRON`: Cron expression for scheduling pruning operations
-- `DOCKER_STOP_CONTAINERS`: Container names to stop during backup (e.g., "mysql-container")
-- `RESTIC_FORGET_ARGS`: Arguments for the `restic forget` command (e.g., "--prune --keep-last 2")
-- `RUN_ON_STARTUP`: Set to "true" to run backup immediately on container start
-- `CHECK_CRON`: Cron expression for scheduling repository health checks (e.g., "51 20 * * *")
-- `RESTIC_CHECK_ARGS`: Arguments for the `restic check` command (e.g., "--read-data")
-- `TZ`: Timezone for the container (e.g., "Asia/Karachi")
-
-### Docker Compose
+## Docker Compose example
 
 ```yaml
 services:
   backup:
-    depends_on:
-      - mysql
-    image: zeeemughal/docker-volume-backup
+    image: zeeemughal/docker-volume-backup:2   # pin a version (or a digest)
+    restart: unless-stopped
+    depends_on: [mysql]
     environment:
       - TZ=Asia/Karachi
-      - RESTIC_REPOSITORY=rclone:gdrive:/backup
-      - BACKUP_CRON=* * * * *
-      - PRUNE_CRON=* * * * *
-      - RESTIC_FORGET_ARGS=--prune --keep-last 2
-      - RUN_ON_STARTUP=true
-      - CHECK_CRON=51 20 * * *
-      - RESTIC_CHECK_ARGS=--read-data
+      - HOSTNAME_TAG=myserver-mysql
+      - RESTIC_REPOSITORY=rclone:gdrive:/mysql
+      - RESTIC_PASSWORD=${RESTIC_PASSWORD}          # from .env (chmod 600)
+      - BACKUP_CRON=0 2 * * *
+      - PRUNE_CRON=30 2 * * *
+      - RESTIC_FORGET_ARGS=--prune --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+      - CHECK_CRON=0 4 * * 0
+      - RESTIC_CHECK_ARGS=--read-data-subset=10%
       - DOCKER_STOP_CONTAINERS=mysql-container
-      - RESTIC_PASSWORD=your_password
+      # - NOTIFY_URL=https://hooks.example.com/...
     volumes:
-      - mysql_data:/data/backup
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ~/.config/rclone:/root/.config/rclone
+      - mysql_data:/data/backup:ro
+      - /var/run/docker.sock:/var/run/docker.sock   # only needed for DOCKER_STOP_CONTAINERS
+      - ~/.config/rclone:/root/.config/rclone        # only needed for rclone: repositories
 
   mysql:
     image: mysql:8.0
     container_name: mysql-container
-    restart: unless-stopped
-    ports:
-      - "3306:3306"
-    environment:
-      MYSQL_ROOT_PASSWORD: rootpassword
-      MYSQL_DATABASE: mydatabase
-      MYSQL_USER: myuser
-      MYSQL_PASSWORD: mypassword
     volumes:
       - mysql_data:/var/lib/mysql
-    networks:
-      - mysql_network
 
 volumes:
   mysql_data:
 ```
 
-### Backup Restoration
+## Manual commands
 
-To restore from backup, uncomment the following lines in your docker-compose.yml:
-
-```yaml
-services:
-  backup:
-    image: zeeemughal/docker-volume-backup
-    environment:
-      - RESTIC_REPOSITORY=rclone:gdrive:/backup
-      - RESTIC_PASSWORD=your_password
-    volumes:
-      - mysql_data:/data/backup
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ~/.config/rclone:/root/.config/rclone
-
-    entrypoint:
-      - "/bin/sh"
-      - "-c"
-      - "restic restore latest --target /"
-    restart: "no"
-
-volumes:
-  mysql_data:
-    external: true
+```bash
+docker compose exec backup /backup.sh backup        # back up now
+docker compose exec backup /backup.sh snapshots     # list snapshots
+docker compose exec backup /backup.sh prune         # apply RESTIC_FORGET_ARGS now
+docker compose exec backup /backup.sh check         # check the repository now
+docker compose exec backup /backup.sh restic stats  # any restic command
 ```
 
-## Behavior
+## Restore
 
-1. On startup:
-   - The container checks if the Restic repository exists and initializes it if necessary
-   - If `RUN_ON_STARTUP` is set to true, executes a backup immediately
+The backup service mounts the data read-only, so restore with a one-off container that mounts it
+read-write. Stop the app first; restic recreates the full path (`/data/backup/...`), so restore to `/`:
 
-2. Scheduled Operations:
-   - Backup runs according to `BACKUP_CRON` schedule
-   - Pruning operations run according to `PRUNE_CRON` schedule
-   - Repository health checks run according to `CHECK_CRON` schedule
+```bash
+docker compose stop mysql
+docker run --rm --env-file .env \
+  -e RESTIC_REPOSITORY=rclone:gdrive:/mysql \
+  -v <project>_mysql_data:/data/backup \
+  -v ~/.config/rclone:/root/.config/rclone \
+  zeeemughal/docker-volume-backup:2 restore latest /     # or a snapshot ID instead of "latest"
+docker compose start mysql
+```
 
-3. During backup:
-   - Stops specified containers (`DOCKER_STOP_CONTAINERS`)
-   - Performs the backup
-   - Restarts previously stopped containers
+To inspect a backup without touching the app, restore into a temporary folder instead
+(`-v "$PWD/restore:/restore" … restore latest /restore`); files land in `./restore/data/backup/`.
 
-4. During pruning:
-   - Executes forget command with specified `RESTIC_FORGET_ARGS`
-   - Prunes the repository to remove deleted data
+## Security notes
 
-## Notes
+- Mounting `docker.sock` gives the container root-equivalent access to the host. Only mount it when
+  you use `DOCKER_STOP_CONTAINERS`, and pin the image version or digest.
+- The rclone config holds a token for your storage. Use a narrow scope (e.g. Google Drive `drive.file`)
+  and one token per host.
+- Keep a copy of `RESTIC_PASSWORD` outside the system being backed up — without it the backup cannot be restored.
 
-- The Docker socket mount is required for container management
-- Configure RClone before using with cloud storage providers
-- The RClone configuration file must be mounted at `/root/.config/rclone`
-- Consider using environment files or secrets for sensitive variables
-- All times are interpreted in the container's timezone (set via `TZ` variable)
+## Upgrading from v1
+
+All v1 variables keep working. Differences: prune and check now actually run on their schedules
+(v1 only ran them at startup), cron supports full syntax, failures return non-zero exit codes, and
+the app is not stopped when the repository is unreachable. Set `HOSTNAME_TAG` to keep incremental
+backups fast across container recreations.
